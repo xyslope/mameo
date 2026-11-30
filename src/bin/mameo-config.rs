@@ -16,7 +16,8 @@ mod single_instance;
 #[path = "../config_ui/theme.rs"]
 mod theme;
 
-use mameo::{AppRule, Config};
+use mameo::microphone::{microphones, Microphone};
+use mameo::{with_config_write_lock, AppRule, Config, MicrophoneMode};
 use theme::{ACCENT, BORDER};
 
 /// 起動引数で設定またはプロンプトのタブを選ぶ。
@@ -98,6 +99,11 @@ struct State {
 
     // --- 設定タブ: 編集中の値（確定時に config.toml へ書き出す） ---
     trigger_key: TriggerKey,
+    microphone_devices: Vec<Microphone>,
+    microphone_device: String,
+    microphone_device_edited: bool,
+    microphone_mode: MicrophoneMode,
+    microphone_keepalive: String,
     language: Language,
     transcription_provider: TranscriptionProvider,
     groq_model: String,
@@ -319,6 +325,11 @@ impl State {
             config_path,
             active_tab: start_tab.unwrap_or(Tab::Settings),
             trigger_key: TriggerKey::parse(&cfg.trigger_key),
+            microphone_devices: microphones(&cpal::default_host(), &cfg.microphone_device),
+            microphone_device: cfg.microphone_device,
+            microphone_device_edited: false,
+            microphone_mode: cfg.microphone_mode,
+            microphone_keepalive: cfg.microphone_keepalive_minutes.to_string(),
             language: Language::parse(&cfg.language),
             transcription_provider: TranscriptionProvider::parse(&cfg.transcription_provider),
             groq_model: cfg.groq_model,
@@ -339,7 +350,19 @@ impl State {
     }
 
     fn to_config(&self) -> Config {
+        let current = Config::load_or_default(&self.base_dir);
         Config {
+            microphone_device: if self.microphone_device_edited {
+                self.microphone_device.clone()
+            } else {
+                current.microphone_device.clone()
+            },
+            microphone_mode: self.microphone_mode,
+            microphone_keepalive_minutes: self
+                .microphone_keepalive
+                .trim()
+                .parse()
+                .unwrap_or(current.microphone_keepalive_minutes),
             trigger_key: self.trigger_key.as_str().to_string(),
             language: self.language.as_str().to_string(),
             transcription_provider: self.transcription_provider.as_str().to_string(),
@@ -358,7 +381,7 @@ impl State {
                     paste_mode: r.paste_mode.as_str().to_string(),
                 })
                 .collect(),
-            ..Config::load_or_default(&self.base_dir)
+            ..current
         }
     }
 
@@ -379,11 +402,28 @@ impl State {
     }
 
     fn save(&mut self) {
-        let cfg = self.to_config();
-        match cfg.save(&self.config_path) {
-            Ok(()) => {
+        if self.microphone_mode == MicrophoneMode::Timeout
+            && !self
+                .microphone_keepalive
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|minutes| minutes > 0)
+        {
+            self.status = "マイクの維持時間は1以上の整数（分）で入力してください。".into();
+            return;
+        }
+        let result = with_config_write_lock(|| {
+            let cfg = self.to_config();
+            cfg.save(&self.config_path)?;
+            Ok(cfg)
+        });
+        match result {
+            Ok(cfg) => {
                 self.status = format!("保存しました: {}", self.config_path.display());
                 self.dirty = false;
+                self.microphone_device = cfg.microphone_device;
+                self.microphone_device_edited = false;
+                self.microphone_keepalive = cfg.microphone_keepalive_minutes.to_string();
             }
             Err(e) => {
                 self.status = format!("保存エラー: {e}");
@@ -401,6 +441,9 @@ enum Message {
     TabSelected(Tab),
 
     TriggerKeySelected(TriggerKey),
+    MicrophoneSelected(Microphone),
+    MicrophoneModeSelected(MicrophoneMode),
+    MicrophoneKeepaliveChanged(String),
     LanguageSelected(Language),
     TranscriptionProviderSelected(TranscriptionProvider),
     ModelChanged(String),
@@ -431,6 +474,19 @@ impl State {
             }
             Message::TriggerKeySelected(k) => {
                 self.trigger_key = k;
+                self.dirty = true;
+            }
+            Message::MicrophoneSelected(device) => {
+                self.microphone_device = device.id;
+                self.microphone_device_edited = true;
+                self.dirty = true;
+            }
+            Message::MicrophoneModeSelected(mode) => {
+                self.microphone_mode = mode;
+                self.dirty = true;
+            }
+            Message::MicrophoneKeepaliveChanged(minutes) => {
+                self.microphone_keepalive = minutes;
                 self.dirty = true;
             }
             Message::LanguageSelected(l) => {
@@ -533,9 +589,12 @@ impl State {
                 } else {
                     match std::fs::read_to_string(self.base_dir.join(&name)) {
                         Ok(body) => {
-                            let mut cfg = Config::load_or_default(&self.base_dir);
-                            cfg.llm_prompt_file = name.clone();
-                            match cfg.save(&self.config_path) {
+                            let result = with_config_write_lock(|| {
+                                let mut cfg = Config::load_or_default(&self.base_dir);
+                                cfg.llm_prompt_file = name.clone();
+                                cfg.save(&self.config_path)
+                            });
+                            match result {
                                 Ok(()) => {
                                     self.selected_prompt = Some(name);
                                     self.prompt_editor = text_editor::Content::with_text(&body);
@@ -601,6 +660,14 @@ impl State {
             }
             Message::RefreshPrompts => {
                 self.prompt_files = list_prompts(&self.base_dir, "");
+                if self.active_tab == Tab::Settings {
+                    if !self.microphone_device_edited {
+                        self.microphone_device =
+                            Config::load_or_default(&self.base_dir).microphone_device;
+                    }
+                    self.microphone_devices =
+                        microphones(&cpal::default_host(), &self.microphone_device);
+                }
             }
         }
         Task::none()
@@ -768,20 +835,49 @@ impl State {
             .padding([8, 28])
             .style(|theme: &Theme, status| button::primary(theme, status));
 
-        column![
-            trigger_row,
-            language_row,
-            provider_row,
-            model_row,
-            test_row,
-            provider_note,
-            clipboard_row,
-            paste_mode_row,
-            rules_box,
-            save_btn,
-        ]
-        .spacing(16)
-        .into()
+        let microphone_device = labeled_row(
+            "入力マイク",
+            pick_list(
+                self.microphone_devices.as_slice(),
+                self.microphone_devices
+                    .iter()
+                    .find(|device| device.id == self.microphone_device),
+                Message::MicrophoneSelected,
+            )
+            .width(320),
+        );
+        let microphone_mode = labeled_row(
+            "マイクの起動方式",
+            pick_list(
+                MicrophoneMode::ALL,
+                Some(self.microphone_mode),
+                Message::MicrophoneModeSelected,
+            )
+            .width(240),
+        );
+        let mut settings = column![trigger_row, microphone_device, microphone_mode];
+        if self.microphone_mode == MicrophoneMode::Timeout {
+            settings = settings.push(labeled_row(
+                "維持時間（分）",
+                text_input("5", &self.microphone_keepalive)
+                    .on_input(Message::MicrophoneKeepaliveChanged)
+                    .width(100),
+            ));
+        }
+        settings
+            .extend([
+                language_row,
+                provider_row,
+                model_row,
+                test_row.into(),
+                provider_note.into(),
+                clipboard_row.into(),
+                paste_mode_row,
+                rules_box.into(),
+                save_btn.into(),
+            ])
+            .spacing(16)
+            .into()
     }
 
     fn view_prompt(&self) -> Element<'_, Message> {

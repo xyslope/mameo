@@ -1,25 +1,22 @@
 #![windows_subsystem = "windows"]
 
 use arboard::Clipboard;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-use mameo::{
-    get_base_dir, is_noise_transcription, load_transcription_prompt, trim_digital_silence, Config,
-};
-use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use mameo::microphone::{self, Microphone, DEFAULT_DEVICE};
+use mameo::{get_base_dir, is_noise_transcription, load_transcription_prompt, Config};
+use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use rdev::{listen, Event, EventType, Key as RKey};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::mpsc;
+use std::sync::{Arc, RwLock};
 use std::thread;
+use std::time::Instant;
 use tray_icon::{Icon, TrayIconBuilder};
 
-struct LiveRecording {
-    sender: SyncSender<Vec<f32>>,
-    control: mameo::transcription::soniox::StreamControl,
-}
+mod audio_capture;
+use audio_capture::Command as CaptureCommand;
 
 #[cfg(windows)]
 use windows::core::PCWSTR;
@@ -32,8 +29,9 @@ use windows::Win32::System::Threading::{
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, TranslateMessage,
-    MSG,
+    DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer,
+    MessageBoxW, SetTimer, TranslateMessage, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG,
+    WM_TIMER,
 };
 
 fn load_or_create_config(base_dir: &Path) -> Config {
@@ -114,6 +112,14 @@ fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+fn trigger_key(config: &Config) -> RKey {
+    match config.trigger_key.to_ascii_lowercase().as_str() {
+        "rightcontrol" | "rcontrol" => RKey::ControlRight,
+        "rightshift" | "rshift" => RKey::ShiftRight,
+        _ => RKey::AltGr,
+    }
+}
+
 /// GUI (mameo-config.exe) を起動する。tab は設定タブ指定。
 /// exe が無い場合はフォールバック (config.toml を既定エディタで開く)。
 ///
@@ -161,33 +167,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 初回起動時に指示ファイルを用意する。読み取り不可なら既定の本文を使う。
     let _ = load_transcription_prompt(&base_dir, &config.read().unwrap().llm_prompt_file);
 
-    // --- ファイル監視ポーラ（config.toml の外部変更を自動反映） ---
-    // GUI からの保存を Reload 無しで受け取る。mtime 変化検出のみの軽量実装。
-    {
-        let config_watch = Arc::clone(&config);
-        let base = base_dir.clone();
-        thread::spawn(move || {
-            let mut last_cfg_m = file_mtime(&base.join("config.toml"));
-            loop {
-                thread::sleep(std::time::Duration::from_millis(1500));
-                let cfg_m = file_mtime(&base.join("config.toml"));
-                if cfg_m != last_cfg_m {
-                    last_cfg_m = cfg_m;
-                    let c = Config::load_or_default(&base);
-                    if let Ok(mut w) = config_watch.try_write() {
-                        *w = c;
-                    }
-                }
-            }
-        });
-    }
-
     // --- タスクトレイメニューの構築 ---
     let tray_menu = Menu::new();
     let item_open_config = MenuItem::new("設定を開く", true, None);
     let item_open_folder = MenuItem::new("設定フォルダを開く", true, None);
     let item_reload = MenuItem::new("設定の再読み込み", true, None);
-    let item_microphone = MenuItem::new("マイク: 確認中…", false, None);
+    let item_microphone = Submenu::new("入力マイク", true);
     let item_exit = MenuItem::new("終了 (Exit)", true, None);
 
     let _ = tray_menu.append(&item_open_config);
@@ -197,301 +182,223 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = tray_menu.append(&PredefinedMenuItem::separator());
     let _ = tray_menu.append(&item_exit);
 
-    let _tray_icon = TrayIconBuilder::new()
+    let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("mameo - 音声入力")
         .with_icon(create_default_icon())
         .build()?;
 
-    // --- 音声入力ストリーム初期化 ---
     let host = cpal::default_host();
-    let device = host.default_input_device().expect("No input device found");
-    let device_name = device.name().unwrap_or_else(|_| "名称不明".to_string());
-    item_microphone.set_text(format!("マイク: {device_name}"));
-    let audio_cfg = device
-        .default_input_config()
-        .expect("Failed to get audio config");
-    let sample_rate = audio_cfg.sample_rate().0;
-    let channels = audio_cfg.channels();
+    let config_path = base_dir.join("config.toml");
+    let mut last_config_mtime = file_mtime(&config_path);
+    let mut menu_devices = Vec::new();
+    let mut microphone_items = Vec::new();
+    let mut selected = config.read().unwrap().microphone_device.clone();
+    refresh_microphone_menu(
+        &host,
+        &item_microphone,
+        &selected,
+        &mut menu_devices,
+        &mut microphone_items,
+    );
 
-    let is_recording = Arc::new(AtomicBool::new(false));
-    let audio_buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    let live_recording: Arc<Mutex<Option<LiveRecording>>> = Arc::new(Mutex::new(None));
+    let (send_capture, receive_capture) = mpsc::channel();
+    let (send_status, receive_status) = mpsc::channel();
+    let capture_config = Arc::clone(&config);
+    let capture_base = base_dir.clone();
+    let capture_worker = thread::spawn(move || {
+        audio_capture::run(receive_capture, capture_config, capture_base, send_status);
+    });
 
-    let audio_buf_clone = Arc::clone(&audio_buffer);
-    let is_rec_clone = Arc::clone(&is_recording);
-    let live_audio = Arc::clone(&live_recording);
-    let stream_failed = Arc::new(AtomicBool::new(false));
-    let stream_failed_cb = Arc::clone(&stream_failed);
-
-    let stream = device.build_input_stream(
-        &audio_cfg.into(),
-        move |data: &[f32], _: &_| {
-            let live = live_audio.lock().unwrap();
-            if is_rec_clone.load(Ordering::SeqCst) {
-                if let Some(recording) = live.as_ref() {
-                    let mono = data
-                        .chunks(channels as usize)
-                        .map(|chunk| chunk.iter().sum::<f32>() / channels as f32)
-                        .collect();
-                    if let Err(TrySendError::Full(_)) = recording.sender.try_send(mono) {
-                        recording.control.overflowed.store(true, Ordering::Relaxed);
-                    }
-                    return;
-                }
-                let mut buf = audio_buf_clone.lock().unwrap();
-                for chunk in data.chunks(channels as usize) {
-                    let mono = chunk.iter().sum::<f32>() / channels as f32;
-                    buf.push(mono);
-                }
-            }
-        },
-        move |err| {
-            eprintln!("Audio stream error: {err}");
-            stream_failed_cb.store(true, Ordering::SeqCst);
-        },
-        None,
-    )?;
-    stream.play()?;
-    let mut stream = Some(stream);
-
-    // --- キーボード監視スレッド ---
-    let is_rec_key = Arc::clone(&is_recording);
-    let audio_buf_key = Arc::clone(&audio_buffer);
-    let config_key = Arc::clone(&config);
-    let prompt_base_dir = base_dir.clone();
-    let live_key = Arc::clone(&live_recording);
-
+    let keyboard_config = Arc::clone(&config);
+    let keyboard_capture = send_capture.clone();
+    let initial_key = trigger_key(&config.read().unwrap());
     thread::spawn(move || {
+        let mut held_key = None;
+        let mut target_key = initial_key;
         let _ = listen(move |event: Event| {
-            let target_key = {
-                let cfg = config_key.read().unwrap();
-                let k = match cfg.trigger_key.to_lowercase().as_str() {
-                    "rightcontrol" | "rcontrol" => RKey::ControlRight,
-                    "rightshift" | "rshift" => RKey::ShiftRight,
-                    _ => RKey::AltGr,
-                };
-                k
-            };
-
-            if event.event_type == EventType::KeyPress(target_key) {
-                if !is_rec_key.load(Ordering::SeqCst) {
-                    let request_config = config_key.read().unwrap().clone();
-                    let mut live = live_key.lock().unwrap();
-                    audio_buf_key.lock().unwrap().clear();
-                    if request_config
-                        .transcription_provider
-                        .trim()
-                        .eq_ignore_ascii_case("soniox")
-                    {
-                        // 上限付きチャネル。音声コールバックでは try_send のみ。
-                        let (sender, receiver) = sync_channel(512);
-                        let control = mameo::transcription::soniox::StreamControl::default();
-                        *live = Some(LiveRecording {
-                            sender,
-                            control: control.clone(),
-                        });
-                        let paste_config = Arc::clone(&config_key);
-                        let base = prompt_base_dir.clone();
-                        thread::spawn(move || {
-                            let prompt =
-                                load_transcription_prompt(&base, &request_config.llm_prompt_file);
-                            match mameo::transcription::soniox::transcribe_stream(
-                                &request_config,
-                                sample_rate,
-                                receiver,
-                                control,
-                                &prompt,
-                            ) {
-                                Ok(result) => {
-                                    eprintln!("Soniox finalization: {}ms", result.finalize_ms);
-                                    let timing = serde_json::json!({
-                                        "connection_ms": result.connection_ms,
-                                        "release_to_finalize_request_ms": result.release_to_finalize_request_ms,
-                                        "finalize_ms": result.finalize_ms,
-                                        "release_to_result_ms": result.release_to_result_ms,
-                                    });
-                                    let diagnostic = if request_config.debug_transcription
-                                        && !result.diagnostic_samples.is_empty()
-                                    {
-                                        samples_to_wav(&result.diagnostic_samples, sample_rate)
-                                            .ok()
-                                            .and_then(|wav| save_diagnostic_audio(&base, &wav))
-                                    } else {
-                                        None
-                                    };
-                                    deliver_transcription(
-                                        result.text,
-                                        &request_config,
-                                        &paste_config,
-                                        diagnostic.as_deref(),
-                                        Some(&timing),
-                                    );
-                                }
-                                Err(error) => eprintln!("Streaming transcription failed: {error}"),
-                            }
-                        });
-                    }
-                    is_rec_key.store(true, Ordering::SeqCst);
+            if let Some(key) = held_key {
+                if event.event_type == EventType::KeyRelease(key) {
+                    held_key = None;
+                    let _ = keyboard_capture.send(CaptureCommand::Release(Instant::now()));
                 }
-            } else if event.event_type == EventType::KeyRelease(target_key)
-                && is_rec_key.load(Ordering::SeqCst)
-            {
-                {
-                    let mut live = live_key.lock().unwrap();
-                    is_rec_key.store(false, Ordering::SeqCst);
-                    // Senderを破棄して確定を通知。次の録音とは別のチャネルを使う。
-                    if let Some(recording) = live.take() {
-                        *recording.control.released_at.lock().unwrap() =
-                            Some(std::time::Instant::now());
-                        drop(recording);
-                        return;
-                    }
+                return;
+            }
+            if let EventType::KeyPress(key) = event.event_type {
+                if let Ok(config) = keyboard_config.try_read() {
+                    target_key = trigger_key(&config);
                 }
-
-                let samples = audio_buf_key.lock().unwrap().clone();
-                if samples.len() < (sample_rate as usize / 5) {
-                    return; // 0.2秒未満はスキップ
+                if key == target_key {
+                    held_key = Some(key);
+                    let _ = keyboard_capture.send(CaptureCommand::Start);
                 }
-
-                let config_clone = Arc::clone(&config_key);
-                let prompt_base = prompt_base_dir.clone();
-
-                thread::spawn(move || {
-                    let samples = trim_digital_silence(&samples);
-                    if samples.is_empty() {
-                        return; // 完全な無音は API に送らない。
-                    }
-                    if let Ok(wav_bytes) = samples_to_wav(samples, sample_rate) {
-                        let request_config = config_clone.read().unwrap().clone();
-                        let prompt = load_transcription_prompt(
-                            &prompt_base,
-                            &request_config.llm_prompt_file,
-                        );
-                        let diagnostic_path = if request_config.debug_transcription {
-                            save_diagnostic_audio(&prompt_base, &wav_bytes)
-                        } else {
-                            None
-                        };
-
-                        match mameo::transcription::transcribe(&request_config, wav_bytes, &prompt)
-                        {
-                            Ok(text) => deliver_transcription(
-                                text,
-                                &request_config,
-                                &config_clone,
-                                diagnostic_path.as_deref(),
-                                None,
-                            ),
-                            Err(error) => eprintln!("Transcription failed: {error}"),
-                        }
-                    }
-                });
             }
         });
     });
 
-    // --- メインスレッド（Windows メッセージループ & トレイメニュー処理） ---
     let menu_channel = MenuEvent::receiver();
+    let warning_open = Arc::new(AtomicBool::new(false));
+    let mut capture_issue = None;
+    let mut last_issue = None;
+    let mut last_warning = None;
 
-    #[cfg(windows)]
     unsafe {
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // A thread timer also wakes the loop when the tray is untouched.
+        let timer = SetTimer(None, 0, 1000, None);
+        if timer == 0 {
+            let error = windows::core::Error::from_win32();
+            let _ = send_capture.send(CaptureCommand::Exit);
+            let _ = capture_worker.join();
+            return Err(error.into());
+        }
+        let mut msg = MSG::default();
+        'events: while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
 
-            // WASAPI ストリームはスリープ復帰後に無効化されることがある。
-            // エラーを検出したら既定入力デバイスからストリームを作り直す。
-            if stream_failed.swap(false, Ordering::SeqCst) {
-                stream.take();
-                thread::sleep(std::time::Duration::from_millis(500));
-                match host.default_input_device() {
-                    Some(device) => match device.default_input_config() {
-                        Ok(cfg) => {
-                            let name = device.name().unwrap_or_else(|_| "名称不明".to_string());
-                            match device.build_input_stream(
-                                &cfg.into(),
-                                {
-                                    let audio_buf = Arc::clone(&audio_buffer);
-                                    let recording = Arc::clone(&is_recording);
-                                    let live = Arc::clone(&live_recording);
-                                    let channels = channels as usize;
-                                    move |data: &[f32], _: &_| {
-                                        if !recording.load(Ordering::SeqCst) {
-                                            return;
-                                        }
-                                        let live = live.lock().unwrap();
-                                        if let Some(r) = live.as_ref() {
-                                            let mono = data
-                                                .chunks(channels)
-                                                .map(|c| c.iter().sum::<f32>() / channels as f32)
-                                                .collect();
-                                            if let Err(TrySendError::Full(_)) =
-                                                r.sender.try_send(mono)
-                                            {
-                                                r.control.overflowed.store(true, Ordering::Relaxed);
-                                            }
-                                        } else {
-                                            let mut buf = audio_buf.lock().unwrap();
-                                            for c in data.chunks(channels) {
-                                                buf.push(c.iter().sum::<f32>() / channels as f32);
-                                            }
-                                        }
-                                    }
-                                },
-                                {
-                                    let failed = Arc::clone(&stream_failed);
-                                    move |err| {
-                                        eprintln!("Audio stream error: {err}");
-                                        failed.store(true, Ordering::SeqCst);
-                                    }
-                                },
-                                None,
-                            ) {
-                                Ok(new_stream) => match new_stream.play() {
-                                    Ok(()) => {
-                                        stream = Some(new_stream);
-                                        item_microphone.set_text(format!("マイク: {name}"));
-                                    }
-                                    Err(e) => {
-                                        eprintln!("Could not restart audio stream: {e}");
-                                        stream_failed.store(true, Ordering::SeqCst);
-                                    }
-                                },
-                                Err(e) => {
-                                    eprintln!("Could not rebuild audio stream: {e}");
-                                    stream_failed.store(true, Ordering::SeqCst);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("Could not get audio config after resume: {e}");
-                            stream_failed.store(true, Ordering::SeqCst);
-                        }
-                    },
-                    None => {
-                        eprintln!("No input device after resume");
-                        stream_failed.store(true, Ordering::SeqCst);
-                    }
-                }
-            }
-            if let Ok(event) = menu_channel.try_recv() {
+            let mut refresh = msg.message == WM_TIMER && msg.wParam.0 == timer;
+            for event in menu_channel.try_iter() {
                 if event.id == item_open_config.id() {
-                    launch_gui_or_editor(&base_dir, None, &base_dir.join("config.toml"));
+                    launch_gui_or_editor(&base_dir, None, &config_path);
                 } else if event.id == item_open_folder.id() {
                     open_file(&base_dir);
                 } else if event.id == item_reload.id() {
-                    let mut c = config.write().unwrap();
-                    *c = load_or_create_config(&base_dir);
+                    let updated = load_or_create_config(&base_dir);
+                    *config.write().unwrap() = updated;
+                    let _ = send_capture.send(CaptureCommand::Refresh);
+                    refresh = true;
                 } else if event.id == item_exit.id() {
-                    std::process::exit(0);
+                    break 'events;
+                } else if let Some((_, device)) = microphone_items
+                    .iter()
+                    .find(|(item, _)| event.id == item.id())
+                {
+                    match microphone::save_selection(&config_path, device) {
+                        Ok(()) => {
+                            config.write().unwrap().microphone_device.clone_from(device);
+                            let _ = send_capture.send(CaptureCommand::Refresh);
+                        }
+                        Err(error) => {
+                            notify_warning(
+                                format!("マイクの選択を保存できませんでした。\n{error}"),
+                                &warning_open,
+                            );
+                        }
+                    }
+                    refresh = true;
+                }
+            }
+
+            if refresh {
+                let modified = file_mtime(&config_path);
+                if modified != last_config_mtime {
+                    if let Some(updated) = std::fs::read_to_string(&config_path)
+                        .ok()
+                        .and_then(|text| toml::from_str::<Config>(&text).ok())
+                    {
+                        *config.write().unwrap() = updated;
+                        last_config_mtime = modified;
+                        let _ = send_capture.send(CaptureCommand::Refresh);
+                    }
+                }
+                selected = config.read().unwrap().microphone_device.clone();
+                let missing = refresh_microphone_menu(
+                    &host,
+                    &item_microphone,
+                    &selected,
+                    &mut menu_devices,
+                    &mut microphone_items,
+                );
+                for issue in receive_status.try_iter() {
+                    capture_issue = issue;
+                }
+                let issue = if missing {
+                    capture_issue = None;
+                    Some("選択したマイクが見つかりません。接続を確認してください。".to_owned())
+                } else {
+                    capture_issue.clone()
+                };
+                if issue != last_issue {
+                    let tooltip = if issue.is_some() {
+                        "mameo - マイクを確認してください"
+                    } else {
+                        "mameo - 音声入力"
+                    };
+                    let _ = tray_icon.set_tooltip(Some(tooltip));
+                    last_issue.clone_from(&issue);
+                }
+                if issue != last_warning {
+                    if let Some(message) = issue.as_ref() {
+                        if notify_warning(message.clone(), &warning_open) {
+                            last_warning = issue;
+                            capture_issue = None;
+                        }
+                    } else {
+                        last_warning = None;
+                    }
                 }
             }
         }
+        let _ = KillTimer(None, timer);
     }
 
+    let _ = send_capture.send(CaptureCommand::Exit);
+    let _ = capture_worker.join();
     Ok(())
+}
+
+fn refresh_microphone_menu(
+    host: &cpal::Host,
+    menu: &Submenu,
+    selected: &str,
+    known: &mut Vec<Microphone>,
+    items: &mut Vec<(CheckMenuItem, String)>,
+) -> bool {
+    let devices = microphone::microphones(host, selected);
+    let missing = devices
+        .last()
+        .is_some_and(|device| device.id == selected && !device.connected);
+    if *known != devices {
+        for (item, _) in items.drain(..) {
+            let _ = menu.remove(&item);
+        }
+        for device in &devices {
+            let item = CheckMenuItem::new(
+                device.to_string(),
+                device.connected,
+                device.id == selected,
+                None,
+            );
+            let _ = menu.append(&item);
+            items.push((item, device.id.clone()));
+        }
+        *known = devices;
+    } else {
+        for (item, id) in items {
+            item.set_checked(id == selected);
+        }
+    }
+    missing && selected != DEFAULT_DEVICE
+}
+
+fn notify_warning(message: String, open: &Arc<AtomicBool>) -> bool {
+    if open.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let open = Arc::clone(open);
+    thread::spawn(move || {
+        let message: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(message.as_ptr()),
+                windows::core::w!("mameo"),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+            );
+        }
+        open.store(false, Ordering::Release);
+    });
+    true
 }
 
 /// 明示的に有効化した場合だけ保存。API キーやプロンプトは記録しない。

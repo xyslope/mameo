@@ -44,9 +44,37 @@ pub struct AppRule {
     pub paste_mode: String,
 }
 
+pub mod microphone;
+
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MicrophoneMode {
+    #[default]
+    OnDemand,
+    Timeout,
+    Always,
+}
+
+impl MicrophoneMode {
+    pub const ALL: [Self; 3] = [Self::OnDemand, Self::Timeout, Self::Always];
+}
+
+impl std::fmt::Display for MicrophoneMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OnDemand => "録音中のみ",
+            Self::Timeout => "録音後に一定時間維持",
+            Self::Always => "常に維持",
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
+    pub microphone_device: String,
+    pub microphone_mode: MicrophoneMode,
+    pub microphone_keepalive_minutes: u32,
     pub trigger_key: String,
     pub language: String,
     #[serde(default = "default_llm_prompt_file")]
@@ -67,6 +95,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            microphone_device: microphone::DEFAULT_DEVICE.into(),
+            microphone_mode: MicrophoneMode::OnDemand,
+            microphone_keepalive_minutes: 5,
             trigger_key: "RightAlt".to_string(),
             language: "ja".to_string(),
             llm_prompt_file: default_llm_prompt_file(),
@@ -179,8 +210,51 @@ impl Config {
     /// config.toml を保存する。
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let toml_str = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, toml_str).map_err(|e| e.to_string())
+        write_config(path, &toml_str).map_err(|e| e.to_string())
     }
+}
+
+fn write_config(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut file = tempfile::NamedTempFile::new_in(parent.unwrap_or_else(|| Path::new(".")))?;
+    file.write_all(contents.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
+
+/// 設定アプリとトレイの読み取り・更新・保存を直列化する。
+pub fn with_config_write_lock<T>(update: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    #[cfg(windows)]
+    let _lock = {
+        use windows::core::w;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
+        struct ConfigWriteLock(HANDLE);
+        impl Drop for ConfigWriteLock {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = ReleaseMutex(self.0);
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+
+        unsafe {
+            let handle = CreateMutexW(None, false, w!("Local\\mameo_config_write"))
+                .map_err(|error| error.to_string())?;
+            match WaitForSingleObject(handle, 2_000) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => ConfigWriteLock(handle),
+                _ => {
+                    let _ = CloseHandle(handle);
+                    return Err("設定ファイルの書き込みロックを取得できませんでした。".into());
+                }
+            }
+        }
+    };
+    update()
 }
 
 /// 設定・指示ファイルの共通保存先。exe 隣接のフラグで判定する。
@@ -318,6 +392,14 @@ mod tests {
         value.as_table_mut().unwrap().remove("llm_prompt_file");
         let config: Config = value.try_into().unwrap();
         assert_eq!(config.llm_prompt_file, "llm-jp-normal.md");
+    }
+
+    #[test]
+    fn old_config_uses_windows_default_microphone_on_demand() {
+        let old: Config = toml::from_str("language = \"en\"").unwrap();
+        assert_eq!(old.microphone_device, microphone::DEFAULT_DEVICE);
+        assert_eq!(old.microphone_mode, MicrophoneMode::OnDemand);
+        assert_eq!(old.microphone_keepalive_minutes, 5);
     }
 
     #[test]

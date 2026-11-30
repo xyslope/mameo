@@ -104,6 +104,9 @@ Store版には `portable.flag` を同梱しません。exe の隣に `config.tom
 
 ```toml
 trigger_key = "RightAlt"        # 録音キー: "RightAlt", "RightControl", "RightShift"
+microphone_device = "default"    # Windows の既定。個別のデバイスは画面から選択
+microphone_mode = "on_demand"   # "on_demand", "timeout", "always"
+microphone_keepalive_minutes = 5
 language = "ja"                 # 言語: "ja", "en", "auto"
 llm_prompt_file = "llm-jp-normal.md" # API に渡す指示ファイル（空欄で指示を無効化）
 transcription_provider = "groq" # "groq", "gemini", "soniox"
@@ -125,6 +128,18 @@ paste_mode = "copy_only"        # Emacs では直接貼り付けずクリップ�
 使用中の設定フォルダに UTF-8 の Markdown ファイルを置き、`config.toml` の `llm_prompt_file` で指定します。例えば `llm-jp-normal.md`、`llm-jp-lecture.md`、`llm-en-normal.md` のように、言語と用途を名前に含めて切り替えられます。ファイル名から言語を自動判定することはなく、API の言語指定には `language` を使います（日本語は `ja`）。
 
 別ソフトの `mameo-config` の「プロンプト」タブでも、設定フォルダにある `llm-*.md` の選択、新規作成、本文の編集ができます。選択はその場で `llm_prompt_file` に保存され、次回の録音と次回起動時に使われます。本文は「プロンプトを保存」で保存してください。未保存の本文がある場合は、保存するまで別ファイルへ切り替えられません。日本語・英語の標準プロンプトは初回表示時に存在しない場合だけ作成し、既存ファイルは上書きしません。英語の音声を入力する場合は、設定タブの言語も `en` にしてください。
+
+### 入力マイクと起動方式
+
+設定アプリの「入力マイク」またはタスクトレイの右クリックメニューから、接続中のマイクや「Windows の既定」を選べます。トレイからの選択はその場で保存します。個別に選んだマイクが切断されると通知が表示され、再接続するか選び直すまで録音を開始できません。録音中に変更したマイク設定はキーを離した後に適用します。
+
+- `on_demand` はキーを押してからマイクを開き、離すと解放します。既存設定で起動方式を省略した場合もこの動作です。
+- `timeout` は最初の録音からマイクを開き、最後にキーを離してから指定した分数（初期値は5分）だけ維持します。次の録音を終えるたびに維持時間を数え直します。
+- `always` はアプリの起動中、マイクを維持します。
+
+待機中に取得した音声はその場で破棄します。維持中は Windows にマイク使用中と表示されることがあり、電池の消費、Bluetooth ヘッドセットの通話モードによる音質低下、他のアプリとのマイクの競合が起こる場合があります。
+
+冒頭の欠落を確認するには、同じマイクで `timeout` の最初の録音と、維持時間内の次の録音を比べます。キーを押した直後に同じ短い文を話し、診断 WAV の冒頭を聞き比べてください。診断を有効にすると録音と文字起こし結果を保存します。比較後は `debug_transcription = false` に戻してください。
 
 `llm-jp-lecture.md` の本文例:
 
