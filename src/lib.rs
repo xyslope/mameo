@@ -84,6 +84,8 @@ pub struct Config {
     pub groq_model: String,
     pub gemini_model: String,
     pub soniox_model: String,
+    pub ollama_formatting: bool,
+    pub ollama_model: String,
     pub restore_clipboard: bool,
     /// 原因調査用。録音と認識結果を設定フォルダの diagnostics に保存する。
     pub debug_transcription: bool,
@@ -106,6 +108,8 @@ impl Default for Config {
             groq_model: "whisper-large-v3-turbo".to_string(),
             gemini_model: "gemini-3.8-flash".to_string(),
             soniox_model: "stt-rt-v5".to_string(),
+            ollama_formatting: false,
+            ollama_model: "gemma4:e2b-it-q4_K_M".to_string(),
             restore_clipboard: true,
             debug_transcription: false,
             default_paste_mode: "auto".to_string(),

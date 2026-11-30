@@ -109,7 +109,9 @@ microphone_mode = "on_demand"   # "on_demand", "timeout", "always"
 microphone_keepalive_minutes = 5
 language = "ja"                 # 言語: "ja", "en", "auto"
 llm_prompt_file = "llm-jp-normal.md" # API に渡す指示ファイル（空欄で指示を無効化）
-transcription_provider = "groq" # "groq", "gemini", "soniox"
+transcription_provider = "groq" # "groq", "gemini", "soniox", "local"
+ollama_formatting = false      # ローカル文字起こし後に整形する場合は true
+ollama_model = "gemma4:e2b-it-q4_K_M"
 groq_model = "whisper-large-v3-turbo" # 環境変数 GROQ_API_KEY を使用
 gemini_model = "gemini-3.8-flash"    # 環境変数 GEMINI_API_KEY を使用
 soniox_model = "stt-rt-v5"           # 環境変数 SONIOX_API_KEY を使用
@@ -128,6 +130,12 @@ paste_mode = "copy_only"        # Emacs では直接貼り付けずクリップ�
 使用中の設定フォルダに UTF-8 の Markdown ファイルを置き、`config.toml` の `llm_prompt_file` で指定します。例えば `llm-jp-normal.md`、`llm-jp-lecture.md`、`llm-en-normal.md` のように、言語と用途を名前に含めて切り替えられます。ファイル名から言語を自動判定することはなく、API の言語指定には `language` を使います（日本語は `ja`）。
 
 別ソフトの `mameo-config` の「プロンプト」タブでも、設定フォルダにある `llm-*.md` の選択、新規作成、本文の編集ができます。選択はその場で `llm_prompt_file` に保存され、次回の録音と次回起動時に使われます。本文は「プロンプトを保存」で保存してください。未保存の本文がある場合は、保存するまで別ファイルへ切り替えられません。日本語・英語の標準プロンプトは初回表示時に存在しない場合だけ作成し、既存ファイルは上書きしません。英語の音声を入力する場合は、設定タブの言語も `en` にしてください。
+
+### ローカル文字起こし（Whisper / Ollama）
+
+設定アプリで「文字起こしエンジン」を「ローカル（Whisper）」にし、録音の言語を指定します。Windows の `%LOCALAPPDATA%\Programs\whisper.cpp` に `Release\whisper-cli.exe` と多言語モデル `ggml-base.bin` を配置してください。録音終了後に Whisper を CPU で実行します。処理用の一時 WAV とテキストは処理後に削除します。
+
+「Ollama で句読点と改行を整える」をオンにすると、文字起こし結果をこのPCの Ollama（`127.0.0.1:11434`）に渡します。初期モデル名は `gemma4:e2b-it-q4_K_M` です。整形に失敗した場合や、元の語句が変わった場合は Whisper の結果を貼り付けます。設定アプリの「ローカル動作テスト」で同梱 WAV を処理して結果を確認できます。
 
 ### 入力マイクと起動方式
 

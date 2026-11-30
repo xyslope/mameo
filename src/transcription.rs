@@ -4,23 +4,36 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::blocking::{multipart, Client, Response};
 use serde_json::{json, Value};
 use std::time::Duration;
+mod local;
 pub mod soniox;
 
 pub fn transcribe(config: &Config, wav: Vec<u8>, prompt: &str) -> Result<String, String> {
+    transcribe_impl(config, wav, prompt, false)
+}
+
+pub fn test_transcription(config: &Config, wav: Vec<u8>) -> Result<String, String> {
+    transcribe_impl(config, wav, "", true)
+}
+
+fn transcribe_impl(
+    config: &Config,
+    wav: Vec<u8>,
+    prompt: &str,
+    strict: bool,
+) -> Result<String, String> {
+    let provider = config.transcription_provider.trim().to_ascii_lowercase();
+    if provider == "local" {
+        return local::transcribe(config, &wav, prompt, strict);
+    }
     let client = Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
-    match config
-        .transcription_provider
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    match provider.as_str() {
         "groq" => groq(&client, config, wav, prompt),
         "gemini" => gemini(&client, config, &wav, prompt),
         "soniox" => soniox::transcribe(config, &wav, prompt),
-        _ => Err("transcription_provider must be groq, gemini or soniox".into()),
+        _ => Err("transcription_provider must be groq, gemini, soniox or local".into()),
     }
 }
 

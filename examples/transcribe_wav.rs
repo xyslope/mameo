@@ -5,7 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 5 {
         return Err(
-            "Usage: transcribe_wav <groq|gemini|soniox|soniox-stream> <model> <wav> <settings-directory>".into(),
+            "Usage: transcribe_wav <groq|gemini|soniox|soniox-stream|local> <model-or-whisper> <wav> <settings-directory>".into(),
         );
     }
     let base = std::path::Path::new(&args[4]);
@@ -18,6 +18,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.groq_model = args[2].clone();
     config.gemini_model = args[2].clone();
     config.soniox_model = args[2].clone();
+    if args[1] == "local" {
+        config.ollama_formatting = args[2] != "whisper";
+        config.ollama_model = args[2].clone();
+    }
     let prompt = load_transcription_prompt(base, &config.llm_prompt_file);
     let start = std::time::Instant::now();
     let text = if args[1] == "soniox-stream" {
@@ -74,6 +78,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             result.connection_ms, result.release_to_finalize_request_ms
         );
         result.text
+    } else if args[1] == "local" {
+        mameo::transcription::test_transcription(&config, std::fs::read(&args[3])?)?
     } else {
         mameo::transcription::transcribe(&config, std::fs::read(&args[3])?, &prompt)?
     };

@@ -109,6 +109,8 @@ struct State {
     groq_model: String,
     gemini_model: String,
     soniox_model: String,
+    ollama_formatting: bool,
+    ollama_model: String,
     test_status: String,
     test_log_path: Option<std::path::PathBuf>,
     restore_clipboard: bool,
@@ -204,16 +206,18 @@ enum TranscriptionProvider {
     Groq,
     Gemini,
     Soniox,
+    Local,
 }
 
 impl TranscriptionProvider {
-    const ALL: [Self; 3] = [Self::Groq, Self::Gemini, Self::Soniox];
+    const ALL: [Self; 4] = [Self::Groq, Self::Gemini, Self::Soniox, Self::Local];
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Groq => "groq",
             Self::Gemini => "gemini",
             Self::Soniox => "soniox",
+            Self::Local => "local",
         }
     }
 
@@ -221,6 +225,7 @@ impl TranscriptionProvider {
         match value.to_ascii_lowercase().as_str() {
             "gemini" => Self::Gemini,
             "soniox" => Self::Soniox,
+            "local" => Self::Local,
             _ => Self::Groq,
         }
     }
@@ -232,6 +237,7 @@ impl std::fmt::Display for TranscriptionProvider {
             Self::Groq => "Groq",
             Self::Gemini => "Gemini",
             Self::Soniox => "Soniox",
+            Self::Local => "ローカル（Whisper）",
         })
     }
 }
@@ -335,6 +341,8 @@ impl State {
             groq_model: cfg.groq_model,
             gemini_model: cfg.gemini_model,
             soniox_model: cfg.soniox_model,
+            ollama_formatting: cfg.ollama_formatting,
+            ollama_model: cfg.ollama_model,
             test_status: "未検証".into(),
             test_log_path: None,
             restore_clipboard: cfg.restore_clipboard,
@@ -369,6 +377,8 @@ impl State {
             groq_model: self.groq_model.clone(),
             gemini_model: self.gemini_model.clone(),
             soniox_model: self.soniox_model.clone(),
+            ollama_formatting: self.ollama_formatting,
+            ollama_model: self.ollama_model.clone(),
             // API キーは環境変数から取得し、設定ファイルへ保存しない。
             groq_api_key: String::new(),
             restore_clipboard: self.restore_clipboard,
@@ -390,6 +400,7 @@ impl State {
             TranscriptionProvider::Groq => &mut self.groq_model,
             TranscriptionProvider::Gemini => &mut self.gemini_model,
             TranscriptionProvider::Soniox => &mut self.soniox_model,
+            TranscriptionProvider::Local => &mut self.ollama_model,
         }
     }
 
@@ -398,6 +409,7 @@ impl State {
             TranscriptionProvider::Groq => &self.groq_model,
             TranscriptionProvider::Gemini => &self.gemini_model,
             TranscriptionProvider::Soniox => &self.soniox_model,
+            TranscriptionProvider::Local => &self.ollama_model,
         }
     }
 
@@ -447,6 +459,7 @@ enum Message {
     LanguageSelected(Language),
     TranscriptionProviderSelected(TranscriptionProvider),
     ModelChanged(String),
+    OllamaFormattingToggled(bool),
     TestConnection,
     TestFinished(Result<(String, std::path::PathBuf), String>),
     RestoreClipboardToggled(bool),
@@ -503,6 +516,11 @@ impl State {
                 self.test_status = "未検証".into();
                 self.dirty = true;
             }
+            Message::OllamaFormattingToggled(enabled) => {
+                self.ollama_formatting = enabled;
+                self.test_status = "未検証".into();
+                self.dirty = true;
+            }
             Message::TestConnection => {
                 let mut config = self.to_config();
                 config.llm_prompt_file.clear();
@@ -513,11 +531,12 @@ impl State {
                         let model = match config.transcription_provider.as_str() {
                             "groq" => &config.groq_model,
                             "gemini" => &config.gemini_model,
+                            "local" if config.ollama_formatting => &config.ollama_model,
+                            "local" => "ggml-base.bin",
                             _ => &config.soniox_model,
-                        }
-                        .clone();
+                        };
                         let wav = include_bytes!("../../test-data/transcriptiontest.wav").to_vec();
-                        let result = mameo::transcription::transcribe(&config, wav, "");
+                        let result = mameo::transcription::test_transcription(&config, wav);
                         let success = result.is_ok();
                         let log = format!(
                             "provider={}\nmodel={}\nresult={:?}\n",
@@ -752,7 +771,7 @@ impl State {
         );
 
         let provider_row = labeled_row(
-            "文字起こしモデル",
+            "文字起こしエンジン",
             pick_list(
                 TranscriptionProvider::ALL,
                 Some(self.transcription_provider),
@@ -760,14 +779,25 @@ impl State {
             )
             .width(180),
         );
+        let local = self.transcription_provider == TranscriptionProvider::Local;
+        let model_label = if local {
+            "Ollama モデル名"
+        } else {
+            "モデル名"
+        };
         let model_row = labeled_row(
-            "モデル名",
+            model_label,
             text_input("モデル名", self.current_model())
                 .on_input(Message::ModelChanged)
                 .width(240),
         );
         let test_row = row![
-            button("接続テスト").on_press(Message::TestConnection),
+            button(if local {
+                "ローカル動作テスト"
+            } else {
+                "接続テスト"
+            })
+            .on_press(Message::TestConnection),
             text(if let Some(path) = &self.test_log_path {
                 format!("{} — {}", self.test_status, path.display())
             } else {
@@ -777,9 +807,11 @@ impl State {
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center);
-        let provider_note = text(
-            "API キーは GROQ_API_KEY / GEMINI_API_KEY / SONIOX_API_KEY 環境変数で設定します。接続テストでは test-data/transcriptiontest.wav を送信します。",
-        ).size(11);
+        let provider_note = text(if local {
+            "同梱のサンプル音声でローカル動作を確認します。Whisper はインストール済みの多言語 base を使用します。"
+        } else {
+            "API キーは GROQ_API_KEY / GEMINI_API_KEY / SONIOX_API_KEY 環境変数で設定します。接続テストでは test-data/transcriptiontest.wav を送信します。"
+        }).size(11);
 
         let clipboard_row = row![checkbox(self.restore_clipboard)
             .label("音声入力後にクリップボードの内容を復元する")
@@ -864,11 +896,19 @@ impl State {
                     .width(100),
             ));
         }
+        settings = settings.push(language_row).push(provider_row);
+        if local {
+            settings = settings.push(
+                checkbox(self.ollama_formatting)
+                    .label("Ollama で句読点と改行を整える")
+                    .on_toggle(Message::OllamaFormattingToggled),
+            );
+        }
+        if !local || self.ollama_formatting {
+            settings = settings.push(model_row);
+        }
         settings
             .extend([
-                language_row,
-                provider_row,
-                model_row,
                 test_row.into(),
                 provider_note.into(),
                 clipboard_row.into(),
