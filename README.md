@@ -29,18 +29,13 @@ Windows 向けの超軽量・低遅延な Push-to-Talk 型 音声入力ツール
 
 ### 方法 B: ソースからビルドする
 
-開発環境でのビルド・配置・再起動は、実行中の `mameo.exe` を終了してから行います。PowerShell でリポジトリのルートに移動し、次を実行してください。
+PowerShell でリポジトリのルートから次を実行します。
 
 ```powershell
-Get-Process mameo -ErrorAction SilentlyContinue | Stop-Process -Force
-cargo build --release --bin mameo --bin mameo-config
-New-Item -ItemType Directory -Force "$HOME/bin/mameo" | Out-Null
-Copy-Item target/release/mameo.exe "$HOME/bin/mameo/mameo.exe" -Force
-Copy-Item target/release/mameo-config.exe "$HOME/bin/mameo/mameo-config.exe" -Force
-Start-Process "$HOME/bin/mameo/mameo.exe"
+.\deploy-local.ps1
 ```
 
-この手順で `mameo.exe` を停止し、ビルドした実行ファイルを `~/bin/mameo`（通常は `C:\Users\<ユーザー名>\bin\mameo`）へ配置して、Mameo を起動します。設定アプリ単独の起動は `cargo run --release --bin mameo-config` です。
+リリースビルドが成功すると、`~/bin/mameo` の mameo を停止し、`mameo.exe` と `mameo-config.exe` を入れ替えて mameo を起動します。設定アプリ単独の起動は `cargo run --release --bin mameo-config` です。
 ポータブル版として使う場合は、`portable.flag` を実行ファイルと同じフォルダに配置してください。`cargo build` はフラグを自動コピーしません。
 
 ---

@@ -8,7 +8,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed={SOURCE}");
 
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    let artwork = image::open(SOURCE)?;
+    // Crop the white border while keeping the whiskers and ground marks.
+    let artwork = image::open(SOURCE)?.crop_imm(340, 228, 860, 600);
     let mut frames = Vec::new();
     for size in [16, 24, 32, 48, 64, 256] {
         let resized = artwork
