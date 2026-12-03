@@ -79,27 +79,6 @@ fn get_active_process_name() -> Option<String> {
     None
 }
 
-// 16x16 のミニマムな赤丸アイコンをインメモリ生成
-fn create_default_icon() -> Icon {
-    let width = 16;
-    let height = 16;
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq <= 36.0 {
-                // 赤色ドット（マイク録音・常駐のシンボル）
-                rgba.extend_from_slice(&[220, 50, 50, 255]);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            }
-        }
-    }
-    Icon::from_rgba(rgba, width, height).expect("Failed to create tray icon")
-}
-
 // 関連付けられた既定エディタで開く
 fn open_file(path: &Path) {
     let _ = std::process::Command::new("cmd")
@@ -185,7 +164,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("mameo - 音声入力")
-        .with_icon(create_default_icon())
+        .with_icon(
+            Icon::from_rgba(
+                mameo::app_icon::RGBA.to_vec(),
+                mameo::app_icon::SIZE,
+                mameo::app_icon::SIZE,
+            )
+            .expect("Invalid embedded tray icon"),
+        )
         .build()?;
 
     let host = cpal::default_host();

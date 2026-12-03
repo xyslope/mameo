@@ -29,6 +29,10 @@ path = "src/main.rs"
 name = "mameo-config"
 path = "src/bin/mameo-config.rs"
 
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+winresource = "0.1"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",

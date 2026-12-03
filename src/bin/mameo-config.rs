@@ -53,9 +53,19 @@ fn main() -> iced::Result {
     };
     iced::application(State::boot, State::update, State::view)
         .title(window_title)
-        .window_size(iced::Size::new(560.0, 720.0))
-        .resizable(true)
-        .centered()
+        .window(iced::window::Settings {
+            size: iced::Size::new(560.0, 720.0),
+            position: iced::window::Position::Centered,
+            icon: Some(
+                iced::window::icon::from_rgba(
+                    mameo::app_icon::RGBA.to_vec(),
+                    mameo::app_icon::SIZE,
+                    mameo::app_icon::SIZE,
+                )
+                .expect("Invalid embedded window icon"),
+            ),
+            ..iced::window::Settings::default()
+        })
         .theme(aqua_theme)
         .subscription(|_| iced::Subscription::run(refresh_events))
         .run()

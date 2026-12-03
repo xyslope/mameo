@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+pub mod app_icon;
 pub mod transcription;
 
 pub const GROQ_API_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
