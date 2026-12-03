@@ -117,13 +117,17 @@ gemini_model = "gemini-3.8-flash"    # 環境変数 GEMINI_API_KEY を使用
 soniox_model = "stt-rt-v5"           # 環境変数 SONIOX_API_KEY を使用
 restore_clipboard = true        # ペースト後にクリップボード履歴を復元するか
 debug_transcription = false    # true で録音・認識結果を保存（原因調査用）
-default_paste_mode = "auto"     # "auto" (Ctrl+V) または "copy_only"
+default_paste_mode = "auto"     # "auto" (Ctrl+V), "copy_only", "ctrl_y" (Ctrl+Y)
 
 # アプリ個別設定（プロセス名で判定）
 [[app_rules]]
 process_name = "emacs.exe"
-paste_mode = "copy_only"        # Emacs では直接貼り付けずクリップボード格納のみ（p や C-y で貼り付け）
+paste_mode = "ctrl_y"           # Emacs の C-y (yank) で自動挿入
 ```
+
+既存の設定では、設定アプリで `emacs.exe` の貼り付けモードを `ctrl_y` に変更して保存します。
+Emacs では `C-h k C-y` で `yank` の割り当てを確認できます。
+`yank` が Windows のクリップボードを読むには `select-enable-clipboard` を有効にします。
 
 ### 指示ファイル (`llm-言語-種別.md`)
 
