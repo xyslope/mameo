@@ -56,6 +56,8 @@ fn main() -> iced::Result {
         .window(iced::window::Settings {
             size: iced::Size::new(560.0, 720.0),
             position: iced::window::Position::Centered,
+            min_size: Some(iced::Size::new(540.0, 480.0)),
+            exit_on_close_request: false,
             icon: Some(
                 iced::window::icon::from_rgba(
                     mameo::app_icon::RGBA.to_vec(),
@@ -67,7 +69,12 @@ fn main() -> iced::Result {
             ..iced::window::Settings::default()
         })
         .theme(aqua_theme)
-        .subscription(|_| iced::Subscription::run(refresh_events))
+        .subscription(|_| {
+            iced::Subscription::batch([
+                iced::Subscription::run(refresh_events),
+                iced::window::close_requests().map(|_| Message::CloseRequested),
+            ])
+        })
         .run()
 }
 
@@ -135,6 +142,7 @@ struct State {
 
     status: String,
     dirty: bool,
+    confirm_close: bool,
 }
 
 /// pick_list 用トリガーキー
@@ -282,7 +290,11 @@ impl PasteMode {
 
 impl std::fmt::Display for PasteMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(match self {
+            Self::Auto => "自動（Ctrl+V）",
+            Self::CopyOnly => "コピーのみ",
+            Self::CtrlY => "Ctrl+Y",
+        })
     }
 }
 
@@ -364,6 +376,7 @@ impl State {
                 .collect(),
             status: prompt_status,
             dirty: false,
+            confirm_close: false,
         }
     }
 
@@ -481,6 +494,9 @@ enum Message {
     RulePasteModeSelected(usize, PasteMode),
 
     Save,
+    CloseRequested,
+    CancelClose,
+    DiscardAndClose,
     RefreshPrompts,
     PromptSelected(String),
     PromptEdited(text_editor::Action),
@@ -687,6 +703,15 @@ impl State {
             Message::Save => {
                 self.save();
             }
+            Message::CloseRequested => {
+                if self.dirty || self.prompt_dirty {
+                    self.confirm_close = true;
+                } else {
+                    return iced::exit();
+                }
+            }
+            Message::CancelClose => self.confirm_close = false,
+            Message::DiscardAndClose => return iced::exit(),
             Message::RefreshPrompts => {
                 self.prompt_files = list_prompts(&self.base_dir, "");
                 if self.active_tab == Tab::Settings {
@@ -707,67 +732,100 @@ impl State {
     // ---------------------------------------------------------------
 
     fn view(&self) -> Element<'_, Message> {
-        // --- タブバー ---
-        let mut tab_bar = row![].spacing(6);
-        for t in Tab::ALL {
-            let label = text(t.label()).size(14);
-            let btn = if t == self.active_tab {
-                // アクティブタブは水色で強調
-                button(label)
-                    .padding([6, 18])
-                    .style(|theme: &Theme, status| button::Style {
-                        background: Some(iced::Background::Color(ACCENT)),
-                        text_color: theme.palette().background,
-                        ..button::primary(theme, status)
-                    })
-            } else {
-                button(label)
-                    .on_press(Message::TabSelected(t))
-                    .padding([6, 18])
+        let tabs = row(Tab::ALL.map(|tab| {
+            let selected = tab == self.active_tab;
+            let label = text(tab.label()).size(15);
+            let tab_button = button(container(label).center_x(104))
+                .padding([10, 0])
+                .on_press(Message::TabSelected(tab))
+                .style(move |theme, status| theme::tab(theme, status, selected));
+            let underline = container(iced::widget::Space::new().height(2))
+                .width(104)
+                .style(move |_| {
+                    container::Style::default().background(if selected { ACCENT } else { BORDER })
+                });
+            column![tab_button, underline].into()
+        }))
+        .spacing(4)
+        .padding([0, 20]);
+
+        let content: Element<'_, Message> = match self.active_tab {
+            Tab::Settings => scrollable(
+                container(self.view_settings())
+                    .width(Length::Fill)
+                    .padding([14, 20]),
+            )
+            .height(Length::Fill)
+            .into(),
+            Tab::Prompt => container(self.view_prompt())
+                .padding([14, 20])
+                .height(Length::Fill)
+                .into(),
+        };
+        column![
+            tabs,
+            iced::widget::rule::horizontal(1),
+            content,
+            self.view_footer()
+        ]
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_footer(&self) -> Element<'_, Message> {
+        let footer = if self.confirm_close {
+            row![
+                text("未保存の変更を破棄しますか？")
+                    .size(13)
+                    .width(Length::Fill),
+                button("戻る")
+                    .style(button::secondary)
+                    .on_press(Message::CancelClose),
+                button("破棄して閉じる")
+                    .style(button::danger)
+                    .on_press(Message::DiscardAndClose),
+            ]
+        } else {
+            let (label, save) = match self.active_tab {
+                Tab::Settings => ("保存", Some(Message::Save)),
+                Tab::Prompt => (
+                    "プロンプトを保存",
+                    self.selected_prompt.as_ref().map(|_| Message::SavePrompt),
+                ),
             };
-            tab_bar = tab_bar.push(btn);
-        }
-
-        let header = row![text("mameo").size(20), tab_bar,]
-            .spacing(20)
-            .align_y(iced::Alignment::Center);
-
-        let content = match self.active_tab {
-            Tab::Settings => self.view_settings(),
-            Tab::Prompt => self.view_prompt(),
+            let mut status = column![text(&self.status).size(12)].spacing(3);
+            if self.dirty || self.prompt_dirty {
+                status = status.push(text("未保存の変更があります").size(12).color(ACCENT));
+            }
+            row![
+                status.width(Length::Fill),
+                button("閉じる")
+                    .style(button::secondary)
+                    .on_press(Message::CloseRequested),
+                button(label).padding([7, 16]).on_press_maybe(save),
+            ]
         };
 
-        // 下部ステータス行
-        let status_line = text(if self.dirty || self.prompt_dirty {
-            format!("● 未保存の変更があります　{}", self.status)
-        } else {
-            self.status.clone()
-        })
-        .size(12)
-        .style(|_| text::Style {
-            color: Some(ACCENT),
-        });
-
-        let body = column![header, content, status_line]
-            .spacing(14)
-            .padding(20);
-
-        scrollable(container(body).width(Length::Fill).center_x(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        column![
+            iced::widget::rule::horizontal(1),
+            footer
+                .spacing(10)
+                .padding([10, 20])
+                .align_y(iced::Alignment::Center),
+        ]
+        .into()
     }
 
     // --- 設定タブ ---
     fn view_settings(&self) -> Element<'_, Message> {
         let trigger_row = labeled_row(
-            "トリガーキー",
+            "録音キー",
             pick_list(
                 TriggerKey::ALL,
                 Some(self.trigger_key),
                 Message::TriggerKeySelected,
             )
-            .width(180),
+            .width(Length::Fill),
         );
 
         let language_row = labeled_row(
@@ -777,17 +835,17 @@ impl State {
                 Some(self.language),
                 Message::LanguageSelected,
             )
-            .width(180),
+            .width(Length::Fill),
         );
 
         let provider_row = labeled_row(
-            "文字起こしエンジン",
+            "サービス",
             pick_list(
                 TranscriptionProvider::ALL,
                 Some(self.transcription_provider),
                 Message::TranscriptionProviderSelected,
             )
-            .width(180),
+            .width(Length::Fill),
         );
         let local = self.transcription_provider == TranscriptionProvider::Local;
         let model_label = if local {
@@ -799,7 +857,7 @@ impl State {
             model_label,
             text_input("モデル名", self.current_model())
                 .on_input(Message::ModelChanged)
-                .width(240),
+                .width(Length::Fill),
         );
         let test_row = row![
             button(if local {
@@ -807,13 +865,15 @@ impl State {
             } else {
                 "接続テスト"
             })
+            .style(button::secondary)
             .on_press(Message::TestConnection),
             text(if let Some(path) = &self.test_log_path {
                 format!("{} — {}", self.test_status, path.display())
             } else {
                 self.test_status.clone()
             })
-            .size(12),
+            .size(12)
+            .width(Length::Fill),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center);
@@ -823,36 +883,39 @@ impl State {
             "API キーは GROQ_API_KEY / GEMINI_API_KEY / SONIOX_API_KEY 環境変数で設定します。接続テストでは test-data/transcriptiontest.wav を送信します。"
         }).size(11);
 
-        let clipboard_row = row![checkbox(self.restore_clipboard)
-            .label("音声入力後にクリップボードの内容を復元する")
-            .on_toggle(Message::RestoreClipboardToggled)]
-        .spacing(8);
+        let clipboard_row = labeled_row(
+            "",
+            checkbox(self.restore_clipboard)
+                .label("貼り付け後にクリップボードを復元")
+                .on_toggle(Message::RestoreClipboardToggled),
+        );
 
         let paste_mode_row = labeled_row(
-            "既定の貼り付けモード",
+            "既定の動作",
             pick_list(
                 PasteMode::ALL,
                 Some(self.default_paste_mode),
                 Message::PasteModeSelected,
             )
-            .width(180),
+            .width(Length::Fill),
         );
 
         // --- アプリ別ルール ---
-        let mut rules_col = column![text("アプリ別ルール").size(16)].spacing(8);
+        let mut rules_col = column![].spacing(8).width(Length::Fill);
 
         for (i, rule) in self.app_rules.iter().enumerate() {
             rules_col = rules_col.push(
                 row![
                     text_input("process.exe", &rule.process_name)
                         .on_input(move |s| Message::RuleProcessChanged(i, s))
-                        .width(240),
+                        .width(Length::Fill),
                     pick_list(PasteMode::ALL, Some(rule.paste_mode), move |m| {
                         Message::RulePasteModeSelected(i, m)
                     })
-                    .width(150),
+                    .width(128),
                     button(text("削除").size(12))
                         .on_press(Message::RemoveRule(i))
+                        .style(button::subtle)
                         .padding(6),
                 ]
                 .spacing(10)
@@ -860,22 +923,11 @@ impl State {
             );
         }
 
-        rules_col =
-            rules_col.push(button(text("+ ルールを追加").size(13)).on_press(Message::AddRule));
-
-        let rules_box = container(rules_col.spacing(10))
-            .padding(14)
-            .style(|theme: &Theme| {
-                container::Style::default()
-                    .background(theme.palette().background)
-                    .border(iced::Border::default().rounded(8).width(1).color(BORDER))
-            });
-
-        // --- 保存ボタン ---
-        let save_btn = button(text("保存").size(15))
-            .on_press(Message::Save)
-            .padding([8, 28])
-            .style(|theme: &Theme, status| button::primary(theme, status));
+        rules_col = rules_col.push(
+            button(text("＋ ルールを追加").size(13))
+                .style(button::secondary)
+                .on_press(Message::AddRule),
+        );
 
         let microphone_device = labeled_row(
             "入力マイク",
@@ -886,7 +938,7 @@ impl State {
                     .find(|device| device.id == self.microphone_device),
                 Message::MicrophoneSelected,
             )
-            .width(320),
+            .width(Length::Fill),
         );
         let microphone_mode = labeled_row(
             "マイクの起動方式",
@@ -895,44 +947,53 @@ impl State {
                 Some(self.microphone_mode),
                 Message::MicrophoneModeSelected,
             )
-            .width(240),
+            .width(Length::Fill),
         );
-        let mut settings = column![trigger_row, microphone_device, microphone_mode];
+        let mut recording = column![trigger_row, microphone_device, microphone_mode];
         if self.microphone_mode == MicrophoneMode::Timeout {
-            settings = settings.push(labeled_row(
+            recording = recording.push(labeled_row(
                 "維持時間（分）",
                 text_input("5", &self.microphone_keepalive)
                     .on_input(Message::MicrophoneKeepaliveChanged)
                     .width(100),
             ));
         }
-        settings = settings.push(language_row).push(provider_row);
+        let mut transcription = column![provider_row];
         if local {
-            settings = settings.push(
+            transcription = transcription.push(labeled_row(
+                "",
                 checkbox(self.ollama_formatting)
                     .label("Ollama で句読点と改行を整える")
                     .on_toggle(Message::OllamaFormattingToggled),
-            );
+            ));
         }
         if !local || self.ollama_formatting {
-            settings = settings.push(model_row);
+            transcription = transcription.push(model_row);
         }
-        settings
-            .extend([
-                test_row.into(),
-                provider_note.into(),
-                clipboard_row.into(),
-                paste_mode_row,
-                rules_box.into(),
-                save_btn.into(),
-            ])
-            .spacing(16)
-            .into()
+        transcription = transcription
+            .push(language_row)
+            .push(labeled_row("", test_row))
+            .push(provider_note);
+
+        column![
+            settings_group("録音", recording),
+            settings_group("文字起こし", transcription),
+            settings_group(
+                "貼り付け",
+                column![
+                    paste_mode_row,
+                    clipboard_row,
+                    labeled_row("アプリ別ルール", rules_col)
+                ],
+            ),
+        ]
+        .spacing(12)
+        .width(Length::Fill)
+        .into()
     }
 
     fn view_prompt(&self) -> Element<'_, Message> {
         column![
-            text("文字起こしのプロンプト").size(16),
             text(format!("保存先: {}", self.base_dir.display())).size(12),
             text("選択は自動保存され、起動時と次回の録音に使用されます。本文は編集後に保存してください。").size(12),
             pick_list(self.prompt_files.as_slice(), self.selected_prompt.as_ref(), Message::PromptSelected)
@@ -940,13 +1001,12 @@ impl State {
             row![
                 text_input("llm-en-lecture.md", &self.new_prompt_name)
                     .on_input(Message::NewPromptNameChanged).width(Length::Fill),
-                button("新規作成").on_press(Message::CreatePrompt),
+                button("新規作成").style(button::secondary).on_press(Message::CreatePrompt),
             ].spacing(10),
             text("ファイル名では認識言語は変わりません。「設定」の言語を指定してください。").size(12),
             text_editor(&self.prompt_editor).on_action(Message::PromptEdited)
-                .height(360).placeholder("文字起こしの指示や専門用語を入力してください"),
-            button("プロンプトを保存").on_press(Message::SavePrompt).padding([8, 28]),
-        ].spacing(14).into()
+                .height(Length::Fill).placeholder("文字起こしの指示や専門用語を入力してください"),
+        ].spacing(10).height(Length::Fill).into()
     }
 }
 
@@ -954,9 +1014,21 @@ fn labeled_row<'a>(
     label: &'a str,
     widget: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    row![text(label).size(14), widget.into()]
+    row![text(label).size(14).width(150), widget.into()]
+        .width(Length::Fill)
         .spacing(14)
         .align_y(iced::Alignment::Center)
+        .into()
+}
+
+fn settings_group<'a>(
+    title: &'a str,
+    fields: iced::widget::Column<'a, Message>,
+) -> Element<'a, Message> {
+    container(column![text(title).size(16), fields.spacing(8)].spacing(10))
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::group)
         .into()
 }
 
